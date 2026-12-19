@@ -1,0 +1,282 @@
+#include "StackNetwork.h"
+#include "Portal.h"
+#include "Screen.h"
+#include <Preferences.h>
+#include <atomic>
+#include <esp_attr.h>
+#include <esp_random.h>
+#include <esp_system.h>
+#include <esp_wifi.h>
+
+namespace StackNetwork {
+namespace {
+using namespace sc;
+using namespace screen;
+constexpr uint32_t JOIN_MS=20000;
+constexpr bool ENABLE_DNS_FALLBACK=true;  // DNSを自動設定だけにする場合は false
+constexpr char NS[]="sc_wifi";
+constexpr char KEY[]="profiles_v1";
+// 内部RAMの未初期化領域を利用。ソフトウェア再起動直後の一度だけ取り出す。
+__NOINIT_ATTR Candidate handoff;
+std::atomic<int> lastReason{0};
+std::atomic<bool> associated{false};
+bool inApp=false, wasSaved=false, pressed=false;
+uint32_t pressedAt=0, lostSince=0;
+IPAddress shownIP;
+
+void onWifi(WiFiEvent_t event, WiFiEventInfo_t info) {
+  if (event==ARDUINO_EVENT_WIFI_STA_CONNECTED) {
+    lastReason=0;
+    associated=true;
+  }
+  if (event==ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
+    lastReason=info.wifi_sta_disconnected.reason;
+    associated=false;
+  }
+}
+bool ready() {
+  return WiFi.status()==WL_CONNECTED && uint32_t(WiFi.localIP())!=0;
+}
+bool load(Saved& saved) {
+  Preferences prefs;
+  if (!prefs.begin(NS,false)) return false;
+  if (!prefs.isKey(KEY)) return true;
+  return prefs.getBytesLength(KEY)==sizeof saved &&
+         prefs.getBytes(KEY,&saved,sizeof saved)==sizeof saved && validList(saved);
+}
+bool save(const Saved& saved) {
+  Preferences prefs;
+  return prefs.begin(NS,false) && prefs.putBytes(KEY,&saved,sizeof saved)==sizeof saved;
+}
+void fatal(const char* problem) {
+  Serial.println(problem);
+  title("WI-FI  /  ERROR",amber); text(10,65,problem,amber);
+  text(10,122,"Tap to restart");
+  delay(500);
+  for (;;) {
+    M5.update();
+    if (M5.Touch.getDetail().wasPressed()) ESP.restart();
+    delay(15);
+  }
+}
+
+bool scan(const Saved& saved, Nearby& nearby, bool* visible, Terminal& term) {
+  term.log("Scanning 2.4 GHz...",mint);
+  int n=WiFi.scanNetworks(false,true);
+  bool complete=n>=0;
+  for (int i=0;i<n;++i) {
+    auto* ap=static_cast<wifi_ap_record_t*>(WiFi.getScanInfoByIndex(i));
+    if (!ap) { complete=false; continue; }
+    const char* name=reinterpret_cast<const char*>(ap->ssid);
+    if (!validText(name,33,1)) continue;
+    nearby.add(name);
+    int k=lookup(saved,name);
+    if (k>=0 && !visible[k]) {
+      visible[k]=true;
+      term.log(String("Found ")+name,mint);
+      term.log(String("CH ")+ap->primary+"  "+int(ap->rssi)+" dBm",dim);
+    }
+  }
+  WiFi.scanDelete();
+  if (complete) term.log(String("AP count ")+n,dim);
+  else term.log("Scan error, try all",amber);
+  return complete;
+}
+// Arduino 内部の再試行が終了するまで、1回目と同じ条件で待つ。
+// 停止時の切断イベントで理由が上書きされる前に、直近の値を確定する。
+bool join(const Credential& c,Terminal& term) {
+  for (unsigned attempt=1; attempt<=2; ++attempt) {
+    term.log(String("Join ")+c.ssid);
+    associated=false;
+    lastReason=0;
+    WiFi.begin(c.ssid,c.key);
+    uint32_t started=millis();
+    bool sawLink=false;
+    while (millis()-started<JOIN_MS) {
+      if (associated && !sawLink) {
+        term.log("WiFi OK / DHCP...",mint); sawLink=true;
+      }
+      if (ready() && WiFi.SSID()==c.ssid) {
+        term.log(String("IP  ")+WiFi.localIP().toString(),mint);
+        term.log(String("GW  ")+WiFi.gatewayIP().toString());
+        return true;
+      }
+      M5.update(); delay(25);
+    }
+    const bool linked=associated.load();
+    const int reason=lastReason.load();
+    term.log(linked?"DHCP timeout":"WiFi failed",amber);
+    if (reason) term.log(String("Disconnect reason ")+reason,amber);
+    WiFi.disconnect(false,false,800);
+    if (attempt==1 && !linked && reason==WIFI_REASON_AUTH_EXPIRE) {
+      term.log("AUTH_EXPIRE / retry 1s",amber);
+      delay(1000);
+      continue;
+    }
+    delay(250);
+    break;
+  }
+  return false;
+}
+void dns(Terminal* log) {
+  IPAddress a=WiFi.dnsIP(0), b=WiFi.dnsIP(1);
+  Serial.printf("[DNS] primary=%s secondary=%s\n",a.toString().c_str(),b.toString().c_str());
+  if (ENABLE_DNS_FALLBACK && a==IPAddress(0,0,0,0) && b==IPAddress(0,0,0,0)) {
+    const IPAddress google(8,8,8,8);
+    bool ok=WiFi.STA.dnsIP(0,google) && WiFi.dnsIP(0)==google;
+    const char* msg=ok?"DNS fallback 8.8.8.8":"DNS fallback failed";
+    if (log) log->log(msg,ok?mint:amber); else Serial.println(msg);
+  } else if (log) {
+    log->log(String("DNS ")+(a==IPAddress(0,0,0,0)?b:a).toString());
+  }
+}
+void connectScreen() {
+  shownIP=WiFi.localIP();
+  address(wasSaved);
+}
+void setupMode(const Saved& saved,const Nearby& nearby,Terminal& term,bool failed) {
+  term.log("Start setup AP",amber);
+  if (!WiFi.mode(WIFI_AP)) fatal("AP mode failed");
+  char ap[24], pass[13]={};
+  // スマホに残った古いパスワードによる自動再接続を避けるため、SSIDも毎回変える。
+  snprintf(ap,sizeof ap,"SC-SET-%04X",unsigned(esp_random() & 0xffffu));
+  constexpr char symbols[]="ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  for (unsigned i=0;i<12;++i) pass[i]=symbols[esp_random()%32];
+  if (!WiFi.softAP(ap,pass,6,0,1,false,WIFI_AUTH_WPA2_PSK,WIFI_CIPHER_TYPE_CCMP) ||
+      WiFi.softAPIP()!=IPAddress(192,168,4,1)) fatal("AP start failed");
+  if (!openPortal(saved,nearby)) fatal("HTTP start failed");
+  term.log(String("AP ")+ap);
+  term.log("http://192.168.4.1/");
+  heap("setup server on");
+  delay(600);
+  setupAP(ap,pass,failed);
+  wipe(pass,sizeof pass);
+  uint8_t clients=0;
+  for (;;) {
+    M5.update();
+    uint8_t now=WiFi.softAPgetStationNum();
+    if (clients!=now) {
+      clients=now;
+      Serial.printf("[AP] clients=%u\n",unsigned(now));
+      M5.Display.fillCircle(302,14,5,now?mint:dim);
+    }
+    auto t=M5.Touch.getDetail();
+    if (submitted() || (t.wasClicked() && t.y>=197)) break;
+    delay(15);
+  }
+  if (submitted()) {
+    title("WI-FI  /  SETUP"); center(97,"Received",mint);
+    center(135,"Restarting CoreS3",white);
+    delay(1400);
+  }
+  Credential c{};
+  bool have=closePortal(c);
+  if (have) stage(handoff,c);
+  wipe(&c,sizeof c);
+  heap("setup server off");
+  Serial.println(have?"[AP] New candidate / restart":"[AP] Retry saved / restart");
+  Serial.flush();
+  ESP.restart();
+}
+
+// 画面の待ち受け中だけ必要なデータをローカルに配置。
+// 接続後は一覧、端末ログ、HTTPサーバーのタスク・ソケットを残さない。
+void run(bool manual, Credential* candidate) {
+  Terminal term;
+  term.start();
+  Saved saved{};
+  if (!load(saved)) fatal("NVS read failed");
+  term.log(String("Saved ")+saved.count+" / max "+LIMIT);
+  if (!WiFi.mode(WIFI_STA)) fatal("STA start failed");
+  WiFi.setAutoReconnect(false);
+  if (manual || WiFi.STA.connected()) WiFi.disconnect(false,false,1000);
+  delay(250);
+  heap("STA");
+  Nearby nearby{};
+  bool visible[LIMIT]={};
+  bool complete=scan(saved,nearby,visible,term);
+  const Credential* winner=nullptr;
+  if (candidate) {
+    term.log("Try new settings",mint);
+    if (join(*candidate,term)) winner=candidate;
+    else {
+      wipe(candidate,sizeof *candidate);
+      term.log("Not saved / re-enter",amber);
+      delay(1600);
+    }
+  } else if (!manual) {
+    for (unsigned i=0;i<saved.count;++i) {
+      auto& c=saved.entry[i];
+      if (complete && !visible[i]) {
+        term.log(String("Skip ")+c.ssid,dim);
+        continue;
+      }
+      if (join(c,term)) {winner=&c; break;}
+    }
+  }
+  if (!winner) {
+    setupMode(saved,nearby,term,candidate!=nullptr);
+    return;
+  }
+  wasSaved=true;
+  if (promote(saved,*winner)) {
+    wasSaved=save(saved);
+    term.log(wasSaved?"Saved to NVS":"NVS write failed",wasSaved?mint:amber);
+  } else term.log("NVS unchanged",dim);
+  wipe(&saved,sizeof saved);
+  if (candidate) wipe(candidate,sizeof *candidate);
+  dns(&term);
+  term.log("WiFi ready",mint);
+  delay(1050);
+  inApp=pressed=false;
+  lostSince=0;
+  connectScreen();
+  heap("online");
+  Serial.printf("[STACK] loop minimum free=%u bytes\n",unsigned(uxTaskGetStackHighWaterMark(nullptr)));
+}
+} // namespace
+
+void begin() {
+  auto cfg=M5.config();
+  M5.begin(cfg);
+  Serial.begin(115200);
+  if (M5.Display.width()<M5.Display.height()) M5.Display.setRotation(1);
+  M5.Display.setBrightness(145);
+  M5.Display.setTextWrap(false);
+  WiFi.persistent(false);
+  WiFi.onEvent(onWifi);
+  delay(500);
+  Credential candidate{};
+  bool trial=consume(handoff,esp_reset_reason()==ESP_RST_SW,candidate);
+  run(false,trial?&candidate:nullptr);
+  wipe(&candidate,sizeof candidate);
+}
+void update() {
+  M5.update();
+  if (!ready()) {
+    if (!lostSince) lostSince=millis();
+    if (millis()-lostSince>=3000) {Serial.println("Lost WiFi"); run(false,nullptr);}
+    pressed=false;
+    delay(15); return;
+  }
+  if (lostSince || shownIP!=WiFi.localIP()) {
+    lostSince=0; dns(nullptr);
+    shownIP=WiFi.localIP();
+    if (!inApp) connectScreen();
+  }
+  auto t=M5.Touch.getDetail();
+  if (t.wasPressed()) {pressed=true; pressedAt=millis();}
+  if (pressed && t.isPressed() && millis()-pressedAt>=2000) {
+    pressed=false;
+    run(true,nullptr);
+  } else if (pressed && t.wasReleased()) {
+    pressed=false;
+    if (millis()-pressedAt < 700) {
+      inApp=!inApp;
+      if (inApp) {stackMode();Serial.println("[MODE] Stack-chan");}
+      else connectScreen();
+    }
+  }
+  delay(10);
+}
+}

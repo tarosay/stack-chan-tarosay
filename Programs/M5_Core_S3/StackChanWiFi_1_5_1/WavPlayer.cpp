@@ -1,0 +1,333 @@
+#include <algorithm>
+#include "WavPlayer.h"
+#include "WavFormat.h"
+#include "Monitor.h"
+#include "SharedBus.h"
+#include "Screen.h"
+#include <SD.h>
+#include <SPI.h>
+#include <atomic>
+
+namespace player {
+namespace {
+constexpr unsigned blockSize=4608, blocks=3, channel=0;
+constexpr unsigned maxFiles=48, pathLen=192;
+using Path=char[pathLen];
+Path* files=nullptr; // PSRAM, one-based indices in UI, zero is the generated WAV.
+unsigned count=0,indexNow=0;
+uint8_t* pcm=nullptr;
+uint8_t volume=212;
+bool mounted=false, available=false, detail=false;
+unsigned started=0;
+std::atomic<unsigned> repeats{0};
+std::atomic<bool> active{false},cancel{false},dirty{true};
+std::atomic<const char*> status{"Ready"};
+std::atomic<uint32_t> totalMs{0},positionMs{0},rate{0},channels{0};
+const char* selected(){return indexNow?files[indexNow-1]:"DEMO / 3 notes";}
+void note(const char* s){
+  status=s; dirty=true;
+  Serial.printf("[WAV] %s\n",s);
+}
+void resetProgress() {
+  totalMs=0; positionMs=0; rate=0; channels=0; dirty=true;
+}
+
+void scanCard() {
+  if (active) return;
+  count=indexNow=0; resetProgress();
+  meter::log("before-SD");
+  if (!files) files=(Path*)heap_caps_malloc(maxFiles*sizeof(Path),meter::external);
+  if (!files) {note("No PSRAM for SD list");return;}
+  bus::Guard lock;
+  if (mounted) {SD.end();mounted=false;}
+  // CoreS3 (not the Arduino variant's generic SS pin).
+  SPI.begin(36,35,37,4);
+  mounted=SD.begin(4,SPI,20000000);
+  meter::log("after-SD");
+  if (!mounted) {note("No SD / DEMO ready");return;}
+  auto root=SD.open("/");
+  if (!root || !root.isDirectory()) {note("SD root error");return;}
+  while (count<maxFiles) {
+    auto f=root.openNextFile();
+    if (!f) break;
+    const char* name=f.name();
+    if (name && *name=='/') ++name;
+    size_t n=name?strlen(name):0;
+    if (!f.isDirectory() && n>4 && *name!='.' && !strcasecmp(name+n-4,".wav")) {
+      if (n+2>pathLen) Serial.println("[SD] skipping long name");
+      else {
+        snprintf(files[count],pathLen,"/%s",name);
+        ++count;
+        if (!strcasecmp(name,"test.wav")) indexNow=count;
+        Serial.printf("[SD] %u %s\n",count,files[count-1]);
+      }
+    }
+    f.close();
+  }
+  root.close();
+  if (!indexNow && count) indexNow=1;
+  note(count?"SD ready":"No WAV / DEMO ready");
+  meter::log("SD-list");
+}
+
+// Created and destroyed on the audio task, with the UI locked out of the
+// shared bus only during SD access. Neither memory nor SD is copied to pcm twice.
+struct Input {
+  fs::File file;
+  uint8_t* demo=nullptr;
+  uint32_t size=0;
+  const char* open() {
+    if (!indexNow) {
+      demo=(uint8_t*)heap_caps_malloc(wav::demoSize,meter::external);
+      if (!demo) return "Demo PSRAM error";
+      size=wav::demoSize;
+      wav::makeDemo(demo);
+    } else {
+      bus::Guard lock;
+      file=SD.open(selected(),FILE_READ);
+      if (!file) return "SD open failed";
+      size=file.size();
+    }
+    return nullptr;
+  }
+  bool readAt(uint32_t off,uint8_t* dst,size_t n) {
+    if (off>size || n>size-off) return false;
+    if (demo) {memcpy(dst,demo+off,n);return true;}
+    bus::Guard lock;
+    if (file.position()!=off && !file.seek(off)) return false;
+    return file.read(dst,n)==n;
+  }
+  ~Input() {
+    if (demo) heap_caps_free(demo);
+    if (file) {bus::Guard lock;file.close();}
+  }
+};
+
+// Only this task queues channel 0. Three independent buffers provide headroom
+// for two speaker slots and the next SD read. Never infer reuse from millis().
+const char* run() {
+  Input src;
+  auto err=src.open();
+  if (err) return err;
+  wav::Format fmt{};
+  if ((err=wav::parse(src,src.size,fmt))) return err;
+  meter::log("source-open");
+  Serial.printf("[WAV] %u Hz ch=%u PCM16 offset=%u bytes=%u duration=%u ms\n",
+    unsigned(fmt.hz),fmt.channels,unsigned(fmt.offset),unsigned(fmt.bytes),unsigned(fmt.duration(fmt.bytes)));
+  totalMs=fmt.duration(fmt.bytes); rate=fmt.hz; channels=fmt.channels;
+  if (fmt.channels==2) Serial.println("[WAV] stereo input -> LEFT only / mono");
+  note("Playing");
+  uint32_t done=0,seq=0,gaps=0,slowest=0;
+
+  meter::Snapshot atStart{};
+  while (done<fmt.bytes) {
+    if (cancel) return "Stopped";
+    const uint32_t n=std::min<uint32_t>(blockSize,fmt.bytes-done);
+    auto* p=pcm+(seq%blocks)*blockSize;
+    uint32_t t=micros();
+    if (!src.readAt(fmt.offset+done,p,n)) return "SD read failed";
+    slowest=std::max(slowest,uint32_t(micros()-t));
+    // CoreS3の内蔵スピーカー向け。L,R,L,R,... からLだけを前に詰める。
+    // nとdoneは入力バイト数、framesは出力するモノラルのサンプル数。
+    auto* samples=reinterpret_cast<int16_t*>(p);
+    const uint32_t frames=n/fmt.frame();
+    if (fmt.channels==2) {
+      for (uint32_t i=0;i<frames;++i) samples[i]=samples[2*i];
+    }
+    uint32_t wait=millis();
+    while (M5.Speaker.isPlaying(channel)>=2) {
+      if (cancel) return "Stopped";
+      if (millis()-wait>2500) return "Speaker timeout";
+      vTaskDelay(1);
+    }
+    if (cancel) return "Stopped";
+    if (seq && !M5.Speaker.isPlaying(channel)) ++gaps;
+    if (!M5.Speaker.playRaw(samples,frames,fmt.hz,false,1,channel))
+      return "Speaker queue error";
+    done+=n; ++seq;
+    if (seq==1) atStart=meter::Snapshot::read();
+    // Approximate progress from the number of PCM blocks already consumed.
+    uint32_t queued=uint32_t(M5.Speaker.isPlaying(channel))*blockSize;
+    positionMs=fmt.duration(done>queued ? done-queued:0);
+
+  }
+  uint32_t wait=millis();
+  while (M5.Speaker.isPlaying(channel)) {
+    if (cancel) return "Stopped";
+    if (millis()-wait>2500) return "Drain timeout";
+    vTaskDelay(1);
+  }
+  positionMs=totalMs.load();
+  // Logging the first buffer's snapshot here avoids serial stalls during startup.
+  meter::log("first-PCM(snapshot)",atStart);
+  Serial.printf("[WAV] blocks=%u queueEmpty=%u maxRead_us=%u\n",
+    unsigned(seq),unsigned(gaps),unsigned(slowest));
+  return nullptr;
+}
+
+void worker(void*) {
+  for (;;) {
+    ulTaskNotifyTake(pdTRUE,portMAX_DELAY);
+    const char* result=nullptr;
+    const unsigned runs=repeats.load();
+    for (unsigned i=1;i<=runs;++i) {
+      if (runs>1) Serial.printf("[REPEAT] %u/%u\n",i,runs);
+      result=run();
+      if (result || i==runs) break;
+      meter::log("between-plays");
+      for (int j=0;j<25 && !cancel;++j) vTaskDelay(pdMS_TO_TICKS(10));
+      if (cancel) {result="Stopped"; break;}
+      positionMs=0;
+    }
+    if (result) {
+      M5.Speaker.stop(channel);
+      uint32_t t=millis();
+      while (M5.Speaker.isPlaying(channel) && millis()-t<2500) vTaskDelay(1);
+    }
+    note(result?result:"Done");
+    meter::log("after-play");
+    active=false; dirty=true;
+  }
+}
+
+void play(unsigned times=1) {
+  if (active) return;
+  if (!available) {note("Audio init failed");return;}
+  if (M5.Speaker.isPlaying(channel)) {note("Speaker busy");return;}
+  resetProgress();
+  cancel=false; repeats=times;
+  Serial.printf("[WAV] #%u %s\n",++started,selected());
+  meter::log("before-play");
+  note("Opening");
+  active=true;
+  xTaskNotifyGive(meter::audioTask);
+}
+void command(char key) {
+  switch (key) {
+    case 'p': play();break;
+    case 't': play(10); break;
+    case 's': if (active) cancel=true; break;
+    case 'r': scanCard();break;
+    case 'd':
+    case 'n':
+      if (!active) {
+        indexNow=key=='d'?0:(indexNow+1)%(count+1);
+        resetProgress(); note("Ready");Serial.printf("[WAV] %s\n",selected());
+      }
+      break;
+    case '+':case '-':
+      volume=uint8_t(std::max(0,std::min(255,int(volume)+(key=='+'?12:-12))));
+      M5.Speaker.setVolume(volume); dirty=true;
+      Serial.printf("[VOL] %u\n",volume);break;
+    case 'm': meter::log("manual"); break;
+  }
+}
+
+using namespace screen;
+void button(int x,int y,int w,const char* s,bool primary=false,bool enabled=true) {
+  M5.Display.fillRoundRect(x,y,w,38,7,primary?mint:pane);
+  text(x+(w-int(strlen(s))*12)/2,y+11,s,primary?bg:(enabled?white:dim));
+}
+void draw(bool full) {
+  auto mem=meter::Snapshot::read();
+  const bool busy=active;
+  const uint32_t pos=positionMs,dur=totalMs;
+  auto& d=M5.Display;
+  char b[52];
+  bus::Guard lock;
+  d.startWrite();
+  if (full) {
+    title("WAV  /  1.5.1");
+    text(263,7,"< IP",mint);
+    d.fillRect(0,32,320,116,bg);
+    safeLabel(b,selected(),26);
+    text(10,37,b,white);
+    snprintf(b,sizeof b,"%s   %u/%u",status.load(),indexNow,count);
+    text(10,60,b,busy?mint:amber,1);
+    snprintf(b,sizeof b,"VOL %3u",volume);
+    text(261,60,b,white,1);
+    if (rate) snprintf(b,sizeof b,"%u Hz  /  PCM16  /  %s",unsigned(rate.load()),channels==1?"MONO":"LEFT -> MONO");
+    else snprintf(b,sizeof b,"0 = DEMO     SCAN = find WAV files");
+    text(10,78,b,dim,1);
+    button(8,151,122,busy?"STOP":"PLAY",true);
+    button(137,151,85,"NEXT",false,!busy);
+    button(229,151,83,"SCAN",false,!busy);
+    button(8,196,85,"-",false);
+    button(100,196,120,detail?"BACK":"MEM",detail);
+    button(227,196,85,"+",false);
+  }
+  if (detail) {
+    d.fillRect(0,32,320,116,bg);
+    text(10,38,"MEMORY / bytes",mint);
+    text(12,64,"POOL         FREE       MIN     LARGEST",dim,1);
+    snprintf(b,sizeof b,"INT     %9u %9u  %9u",unsigned(mem.ram.free),unsigned(mem.ram.minFree),unsigned(mem.ram.largest));
+    text(12,80,b,white,1);
+    snprintf(b,sizeof b,"PSRAM   %9u %9u  %9u",unsigned(mem.ps.free),unsigned(mem.ps.minFree),unsigned(mem.ps.largest));
+    text(12,96,b,white,1);
+    snprintf(b,sizeof b,"STACK LOW   loop %u    audio %u",
+      meter::mainTask?unsigned(uxTaskGetStackHighWaterMark(meter::mainTask)):0,
+      meter::audioTask?unsigned(uxTaskGetStackHighWaterMark(meter::audioTask)):0);
+    text(12,114,b,dim,1);
+    snprintf(b,sizeof b,"%s     VOL %u",status.load(),volume);
+    text(12,132,b,amber,1);
+    d.endWrite();
+    return;
+  }
+  d.fillRect(10,96,300,48,bg);
+  const uint32_t length=dur?uint32_t(uint64_t(300)*std::min(pos,dur)/dur):0;
+  d.fillRect(10,96,300,4,pane);
+  if (length) d.fillRect(10,96,length,4,mint);
+  snprintf(b,sizeof b,"%02lu:%02lu / %02lu:%02lu   INT free %u KiB",
+       (unsigned long)(pos/60000),(unsigned long)(pos/1000%60),
+       (unsigned long)(dur/60000),(unsigned long)(dur/1000%60),unsigned(mem.ram.free/1024));
+  text(10,109,b,white,1);
+  snprintf(b,sizeof b,"INT max %u KiB     PSRAM free %u KiB",
+       unsigned(mem.ram.largest/1024),unsigned(mem.ps.free/1024));
+  text(10,127,b,dim,1);
+  d.endWrite();
+}
+} // namespace
+
+void begin() {
+  meter::baseline();
+  bus::mutex=xSemaphoreCreateRecursiveMutex();
+  if (!bus::mutex) {note("SPI lock failed");return;}
+  if (!M5.Speaker.begin()) {note("Speaker init failed");return;}
+  M5.Speaker.setVolume(volume);
+  meter::log("speaker");
+  pcm=(uint8_t*)heap_caps_malloc(blockSize*blocks,meter::internal);
+  if (!pcm) {note("PCM buffer failed");return;}
+  meter::log("3x4608-PCM");
+  if (xTaskCreatePinnedToCore(worker,"wavTask",6144,nullptr,3,&meter::audioTask,1)!=pdPASS) {
+    heap_caps_free(pcm);pcm=nullptr;meter::audioTask=nullptr;note("Task init failed");return;
+  }
+  available=true;
+  meter::log("audio-ready");
+  Serial.println("[KEY] p:play t:10x s:stop d:demo r:scan SD n:next +/-:volume m:memory");
+}
+void show(){dirty=false;draw(true);}
+bool tap(int x,int y) {
+  if (y<32 && x>=233) return true;
+  if (y>=151 && y<189) {
+    if (x>=8 && x<130) command(active?'s':'p');
+    if (x>=137 && x<222) command('n');
+    if (x>=229 && x<312) command('r');
+  }
+  if (y>=196 && y<234) {
+    if (x>=8 && x<93) command('-');
+    if (x>=100 && x<220) {detail=!detail; dirty=true; if (detail) command('m');}
+    if (x>=227 && x<312) command('+');
+  }
+  return false;
+}
+void poll(bool visible) {
+  static uint32_t last=0,logTime=0;
+  if (!active) logTime=millis();
+  else if (millis()-logTime>=5000) {logTime=millis();meter::log("playing");}
+  for (int i=0;i<16 && Serial.available();i++) command(Serial.read());
+  if (visible) {
+    const bool full=dirty.exchange(false);
+    if (full || millis()-last>=400) {draw(full);last=millis();}
+  }
+}
+}

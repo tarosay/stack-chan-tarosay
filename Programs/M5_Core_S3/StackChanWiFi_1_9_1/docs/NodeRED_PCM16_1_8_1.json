@@ -1,0 +1,84 @@
+[
+  {
+    "id": "cc18100000000000",
+    "type": "tab",
+    "label": "CoreS3 PCM16 1.8.1",
+    "disabled": false,
+    "info": "MQTT broker 127.0.0.1:1883 / M5-a"
+  },
+  {
+    "id": "cc18100000000001",
+    "type": "inject",
+    "z": "cc18100000000000",
+    "name": "ド・ミ・ソ 1.8.1",
+    "props": [
+      {
+        "p": "payload"
+      }
+    ],
+    "repeat": "",
+    "crontab": "",
+    "once": false,
+    "onceDelay": 0.1,
+    "topic": "",
+    "payload": "",
+    "payloadType": "date",
+    "x": 120,
+    "y": 100,
+    "wires": [
+      [
+        "cc18100000000002"
+      ]
+    ]
+  },
+  {
+    "id": "cc18100000000002",
+    "type": "function",
+    "z": "cc18100000000000",
+    "name": "FULL / 24 kHz / M5-a",
+    "func": "// CoreS3 PCM16 test. Set the device ID to match MqttConfig.h.\nconst device = \"M5-a\";\nif ((context.get(\"until\") || 0) > Date.now()) return null;\ncontext.set(\"until\",Date.now()+4300);\nconst sid=Date.now().toString(36)+\"-\"+Math.random().toString(36).slice(2,8);\nconst base=\"device/\"+device+\"/pcm16/\"+sid;\nconst sr=24000, chunkBytes=4096, pcmBytes=sr*2*3;\nconst count=Math.ceil(pcmBytes/chunkBytes);\nconst ctrl=data=>node.send({topic:base+\"/ctrl\",qos:1,retain:false,payload:JSON.stringify({...data,sid,ts:Date.now()})});\nctrl({type:\"begin\",bufferAll:true,name:\"demo.wav\",sr,ch:1,bits:16,codec:\"pcm16\",seq0:0,chunkBytes,pcmBytes});\nlet seq=0;\nfunction sendNext() {\n    {\n        const offset=seq*chunkBytes;\n        const n=Math.min(chunkBytes,pcmBytes-offset);\n        const b=Buffer.alloc(n+8);\n        b.writeUInt32LE(seq,0);\n        b.writeUInt16LE(n,4);\n        b.writeUInt16LE(seq===count-1?2:0,6);\n        for (let i=0;i<n;i+=2) {\n            const sample=(offset+i)/2;\n            const t=sample%sr/sr;\n            const hz=[523.25,659.25,783.99][Math.floor(sample/sr)];\n            const env=Math.max(0,Math.min(1,t*100,(0.72-t)*100));\n            b.writeInt16LE(Math.round(13000*env*Math.sin(2*Math.PI*hz*t)),8+i);\n        }\n        node.send({topic:base+\"/pcm\",qos:0,retain:false,payload:b});\n        ++seq;\n    }\n    if (seq<count) setTimeout(sendNext,10);\n    else setTimeout(()=>{\n        ctrl({type:\"end\",lastSeq:count-1,chunks:count,pcmBytes});\n        node.status({fill:\"green\",shape:\"dot\",text:\"sent \"+count+\" chunks\"});\n        node.done();\n    },300);\n}\nsetTimeout(sendNext,80);\nreturn null;\n",
+    "outputs": 1,
+    "timeout": 0,
+    "noerr": 0,
+    "initialize": "",
+    "finalize": "",
+    "libs": [],
+    "x": 360,
+    "y": 100,
+    "wires": [
+      [
+        "cc18100000000003"
+      ]
+    ]
+  },
+  {
+    "id": "cc18100000000003",
+    "type": "mqtt out",
+    "z": "cc18100000000000",
+    "name": "MQTT PCM16",
+    "topic": "",
+    "qos": "",
+    "retain": "false",
+    "broker": "cc18100000000004",
+    "x": 610,
+    "y": 100,
+    "wires": []
+  },
+  {
+    "id": "cc18100000000004",
+    "type": "mqtt-broker",
+    "name": "CoreS3 test MQTT",
+    "broker": "127.0.0.1",
+    "port": "1883",
+    "clientid": "",
+    "autoConnect": true,
+    "usetls": false,
+    "protocolVersion": "4",
+    "keepalive": "60",
+    "cleansession": true,
+    "autoUnsubscribe": true,
+    "birthTopic": "",
+    "closeTopic": "",
+    "willTopic": ""
+  }
+]
